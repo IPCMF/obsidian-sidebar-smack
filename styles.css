@@ -1,0 +1,143 @@
+/* ── Peek: a ghost sidebar that slides part-way out from the edge ── */
+
+.sidebar-smack-clip {
+	position: fixed;
+	z-index: var(--layer-popover, 30);
+	overflow: hidden;
+	pointer-events: none;
+}
+
+.sidebar-smack-panel {
+	position: absolute;
+	inset: 0;
+	pointer-events: auto;
+	cursor: pointer;
+	background: var(--background-secondary);
+	box-shadow: 0 0 24px rgba(0, 0, 0, 0.25);
+	transition: transform 240ms cubic-bezier(0.4, 0, 1, 1); /* slide back: ease in */
+}
+
+.sidebar-smack-clip.mod-left .sidebar-smack-panel {
+	transform: translateX(-100%);
+	border-right: 1px solid var(--divider-color);
+}
+
+.sidebar-smack-clip.mod-right .sidebar-smack-panel {
+	transform: translateX(100%);
+	border-left: 1px solid var(--divider-color);
+}
+
+/* push mode: the panel follows the push frame by frame */
+.sidebar-smack-clip.is-live .sidebar-smack-panel {
+	transition: none;
+}
+
+/* slide out with a little overshoot */
+.sidebar-smack-clip.is-peeking .sidebar-smack-panel {
+	transition: transform 280ms cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+
+.sidebar-smack-clip.mod-left.is-peeking .sidebar-smack-panel {
+	transform: translateX(calc(-100% + var(--smack-peek)));
+}
+
+.sidebar-smack-clip.mod-right.is-peeking .sidebar-smack-panel {
+	transform: translateX(calc(100% - var(--smack-peek)));
+}
+
+/* committed: run the rest of the way, then the real sidebar takes over */
+.sidebar-smack-clip.is-committing .sidebar-smack-panel {
+	transition: transform 130ms ease-out;
+	transform: translateX(0) !important;
+}
+
+.sidebar-smack-clip.is-fading {
+	opacity: 0;
+	transition: opacity 180ms ease-out;
+}
+
+/* small grip pill on the inner edge of the peek */
+.sidebar-smack-grip {
+	position: absolute;
+	top: 50%;
+	width: 4px;
+	height: 44px;
+	margin-top: -22px;
+	border-radius: 2px;
+	background: var(--text-faint);
+	opacity: 0.6;
+}
+
+.sidebar-smack-clip.mod-left .sidebar-smack-grip {
+	right: 8px;
+}
+
+.sidebar-smack-clip.mod-right .sidebar-smack-grip {
+	left: 8px;
+}
+
+/* ── Tug: an open sidebar flinches toward shut, then springs back ── */
+/* Uses the separate `translate` property so it stacks on top of any
+   transform Obsidian already applies (e.g. the iPad drawers). */
+
+@keyframes sidebar-smack-tug-left {
+	0% { translate: 0 0; }
+	35% { translate: -14% 0; }
+	70% { translate: 2% 0; }
+	100% { translate: 0 0; }
+}
+
+@keyframes sidebar-smack-tug-right {
+	0% { translate: 0 0; }
+	35% { translate: 14% 0; }
+	70% { translate: -2% 0; }
+	100% { translate: 0 0; }
+}
+
+.sidebar-smack-tug-left {
+	animation: sidebar-smack-tug-left 420ms cubic-bezier(0.3, 0.7, 0.4, 1);
+}
+
+.sidebar-smack-tug-right {
+	animation: sidebar-smack-tug-right 420ms cubic-bezier(0.3, 0.7, 0.4, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sidebar-smack-panel,
+	.sidebar-smack-clip.is-peeking .sidebar-smack-panel,
+	.sidebar-smack-clip.is-committing .sidebar-smack-panel {
+		transition-duration: 1ms;
+	}
+	.sidebar-smack-tug-left,
+	.sidebar-smack-tug-right {
+		animation: none;
+	}
+}
+
+/* ── Settings: calibration readout ── */
+
+.sidebar-smack-calibrate {
+	padding: 12px 14px;
+	margin-bottom: 16px;
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+}
+
+.sidebar-smack-calibrate ul {
+	margin: 8px 0 0;
+	padding-left: 18px;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+}
+
+.sidebar-smack-calibrate li.is-latest {
+	color: var(--text-normal);
+	font-weight: 600;
+}
+
+.sidebar-smack-muted {
+	color: var(--text-faint);
+	list-style: none;
+	margin-left: -18px;
+}
