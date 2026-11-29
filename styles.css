@@ -141,3 +141,40 @@
 	list-style: none;
 	margin-left: -18px;
 }
+
+/* ── Line width: explicit, animatable column (see src/linewidth.ts) ── */
+
+.markdown-source-view.mod-cm6.ss-flow > .cm-editor > .cm-scroller > .cm-sizer,
+.markdown-preview-view.ss-flow > .markdown-preview-sizer {
+	max-width: var(--ss-w) !important;
+	margin-left: var(--ss-ml) !important;
+	margin-right: 0 !important;
+	transition: max-width var(--ss-dur, 250ms) cubic-bezier(0.25, 0.8, 0.3, 1),
+		margin-left var(--ss-dur, 250ms) cubic-bezier(0.25, 0.8, 0.3, 1);
+}
+
+/* the sizer is the only limit, so the text follows it exactly while animating */
+.markdown-source-view.mod-cm6.ss-flow .cm-content,
+.markdown-source-view.mod-cm6.ss-flow .cm-line {
+	max-width: none !important;
+}
+
+.markdown-source-view.mod-cm6.ss-flow.ss-instant > .cm-editor > .cm-scroller > .cm-sizer,
+.markdown-preview-view.ss-flow.ss-instant > .markdown-preview-sizer {
+	transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.markdown-source-view.mod-cm6.ss-flow > .cm-editor > .cm-scroller > .cm-sizer,
+	.markdown-preview-view.ss-flow > .markdown-preview-sizer {
+		transition: none !important;
+	}
+}
+
+/* ── Settings footer ── */
+.sidebar-smack-version {
+	margin-top: 24px;
+	text-align: center;
+	font-size: 12px;
+	color: var(--text-faint);
+}

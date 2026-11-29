@@ -23,7 +23,7 @@ __export(main_exports, {
   default: () => SidebarSmackPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian = require("obsidian");
+var import_obsidian2 = require("obsidian");
 
 // src/gesture.ts
 var VelocityTracker = class {
@@ -275,6 +275,288 @@ var RawMouse = class {
   }
 };
 
+// src/linewidth.ts
+var import_obsidian = require("obsidian");
+var px = (v) => parseFloat(v) || 0;
+var LineFlow = class {
+  constructor(app, opts, rememberWidth) {
+    this.app = app;
+    this.opts = opts;
+    this.rememberWidth = rememberWidth;
+    this.boxes = /* @__PURE__ */ new WeakMap();
+    // sizer → last content-box left
+    this.rll = /* @__PURE__ */ new WeakMap();
+    // host → had readable line width
+    this.observed = /* @__PURE__ */ new WeakSet();
+    this.hosts = /* @__PURE__ */ new Set();
+    this.probe = null;
+    this.windowResizeAt = 0;
+    this.pointerDown = false;
+    this.running = false;
+    this.cleanups = [];
+    this.ro = new ResizeObserver(() => this.pass());
+    this.mo = new MutationObserver((records) => {
+      for (const r of records) {
+        const host = r.target;
+        const now = host.classList.contains("is-readable-line-width");
+        if (this.rll.get(host) !== now) return this.pass();
+      }
+    });
+  }
+  start() {
+    if (this.running) return;
+    this.running = true;
+    const on = (t, ev, fn) => {
+      t.addEventListener(ev, fn, true);
+      this.cleanups.push(() => t.removeEventListener(ev, fn, true));
+    };
+    on(window, "resize", () => this.windowResizeAt = performance.now());
+    on(window, "pointerdown", () => this.pointerDown = true);
+    on(window, "pointerup", () => this.pointerDown = false);
+    on(window, "pointercancel", () => this.pointerDown = false);
+    const ws = this.app.workspace;
+    const refs = [
+      ws.on("layout-change", () => this.pass()),
+      ws.on("active-leaf-change", () => this.pass()),
+      ws.on("css-change", () => {
+        var _a;
+        (_a = this.probe) == null ? void 0 : _a.remove();
+        this.probe = null;
+        this.pass();
+      }),
+      ws.on("resize", () => this.pass())
+    ];
+    this.cleanups.push(() => refs.forEach((r) => ws.offref(r)));
+    const root = this.rootEl();
+    if (root) this.ro.observe(root);
+    this.pass(true);
+  }
+  stop() {
+    var _a;
+    if (!this.running) return;
+    this.running = false;
+    this.cleanups.forEach((f) => f());
+    this.cleanups = [];
+    this.ro.disconnect();
+    this.mo.disconnect();
+    this.observed = /* @__PURE__ */ new WeakSet();
+    this.boxes = /* @__PURE__ */ new WeakMap();
+    (_a = this.probe) == null ? void 0 : _a.remove();
+    this.probe = null;
+    for (const host of this.hosts) {
+      host.removeClass("ss-flow", "ss-instant");
+      host.style.removeProperty("--ss-w");
+      host.style.removeProperty("--ss-ml");
+      host.style.removeProperty("--ss-dur");
+    }
+    this.hosts.clear();
+  }
+  /** Re-read settings (e.g. after the settings tab changes them). */
+  refresh() {
+    if (this.running) this.pass(true);
+  }
+  // ── Layout pass ─────────────────────────────────────────────────────
+  pass(forceInstant = false) {
+    var _a, _b;
+    if (!this.running) return;
+    const o = this.opts();
+    const root = this.rootEl();
+    if (!root) return;
+    const rootRect = root.getBoundingClientRect();
+    if (rootRect.width < 50) return;
+    const W = this.lineWidth();
+    const g = this.geometry(rootRect);
+    const instant = forceInstant || !o.smooth || this.pointerDown || // dragging a sidebar divider: follow the mouse
+    performance.now() - this.windowResizeAt < 250;
+    for (const t of this.targets()) {
+      const { host, scroller, sizer } = t;
+      if (!this.observed.has(scroller)) {
+        this.observed.add(scroller);
+        this.ro.observe(scroller);
+        this.mo.observe(host, { attributes: true, attributeFilter: ["class"] });
+      }
+      this.hosts.add(host);
+      const rll = host.classList.contains("is-readable-line-width");
+      this.rll.set(host, rll);
+      const r = scroller.getBoundingClientRect();
+      if (r.width < 50 || scroller.offsetParent === null) {
+        this.boxes.delete(sizer);
+        continue;
+      }
+      const cs = getComputedStyle(scroller);
+      const boxL = r.left + scroller.clientLeft + px(cs.paddingLeft);
+      const boxR = r.left + scroller.clientLeft + scroller.clientWidth - px(cs.paddingRight);
+      const avail = boxR - boxL;
+      if (avail < 50) continue;
+      let a;
+      let b;
+      const centred = () => {
+        const w = Math.min(W, avail);
+        a = boxL + (avail - w) / 2;
+        b = a + w;
+      };
+      if (!rll) {
+        a = boxL;
+        b = boxR;
+      } else {
+        centred();
+        const leafRect = (_b = (_a = t.host.closest(".workspace-leaf")) == null ? void 0 : _a.getBoundingClientRect()) != null ? _b : r;
+        const spansRoot = leafRect.width >= rootRect.width - 8 && Math.abs(leafRect.left - rootRect.left) < 8;
+        if (o.flow && spansRoot) {
+          const [fa, fb] = this.flowEdges(g, boxL - rootRect.left, rootRect.right - boxR, W, o.mode);
+          const ca = Math.max(fa, boxL);
+          const cb = Math.min(fb, boxR);
+          if (cb - ca >= Math.min(W, avail) - 1) {
+            a = ca;
+            b = cb;
+          }
+        }
+      }
+      this.apply(host, sizer, boxL, b - a, a - boxL, instant, o.durationMs);
+    }
+  }
+  flowEdges(g, offL, offR, W, mode) {
+    const centre = (x0, x1) => {
+      const L = x0 + offL;
+      const R = x1 - offR;
+      const w = Math.min(W, Math.max(0, R - L));
+      const c = (L + R) / 2;
+      return [c - w / 2, c + w / 2];
+    };
+    const red = centre(g.Lopen, g.Ropen);
+    const green = centre(g.Lmin, g.Ropen)[0];
+    const blue = centre(g.Lopen, g.Rmax)[1];
+    const [movesLeft, movesRight] = mode === "freed" ? [g.leftFreed, g.rightFreed] : [g.rightFreed, g.leftFreed];
+    return [movesLeft ? green : red[0], movesRight ? blue : red[1]];
+  }
+  apply(host, sizer, boxL, w, ml, instant, dur) {
+    const set = (width, margin) => {
+      host.style.setProperty("--ss-w", `${width.toFixed(1)}px`);
+      host.style.setProperty("--ss-ml", `${margin.toFixed(1)}px`);
+    };
+    const snap = (width, margin) => {
+      host.addClass("ss-instant");
+      set(width, margin);
+      void sizer.offsetWidth;
+      host.removeClass("ss-instant");
+    };
+    host.style.setProperty("--ss-dur", `${dur}ms`);
+    const prevBoxL = this.boxes.get(sizer);
+    this.boxes.set(sizer, boxL);
+    const fresh = !host.hasClass("ss-flow");
+    host.addClass("ss-flow");
+    if (fresh || instant || prevBoxL === void 0) {
+      snap(w, ml);
+      return;
+    }
+    const shift = prevBoxL - boxL;
+    if (Math.abs(shift) > 0.5) {
+      const cur = getComputedStyle(sizer);
+      snap(sizer.getBoundingClientRect().width, px(cur.marginLeft) + shift);
+    }
+    set(w, ml);
+  }
+  // ── Helpers ─────────────────────────────────────────────────────────
+  rootEl() {
+    const el = this.app.workspace.rootSplit.containerEl;
+    return el instanceof HTMLElement ? el : document.body.querySelector(".workspace-split.mod-root");
+  }
+  splitEl(side) {
+    const split = side === "left" ? this.app.workspace.leftSplit : this.app.workspace.rightSplit;
+    const el = split.containerEl;
+    return el instanceof HTMLElement ? el : null;
+  }
+  /** Inner edge of a visible ribbon, or null. */
+  ribbonEdge(side) {
+    const el = document.body.querySelector(`.workspace-ribbon.mod-${side}`);
+    if (!el || el.offsetParent === null) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0) return null;
+    return side === "left" ? r.right : r.left;
+  }
+  /**
+   * Obsidian's own record of a sidebar's width. Unlike the element's measured
+   * width it stays put while the sidebar animates open/shut (140 ms) and while
+   * it's hidden, so it's the only trustworthy source.
+   */
+  sizeOf(side) {
+    const split = side === "left" ? this.app.workspace.leftSplit : this.app.workspace.rightSplit;
+    const v = split.size;
+    return typeof v === "number" && v > 50 ? v : null;
+  }
+  geometry(root) {
+    var _a, _b, _c, _d;
+    const o = this.opts();
+    const ws = this.app.workspace;
+    const area = ws.containerEl.getBoundingClientRect();
+    const fallback = (w) => w >= 150 ? w : 300;
+    if (!import_obsidian.Platform.isMobile) {
+      const Lmin2 = Math.min(root.left, (_a = this.ribbonEdge("left")) != null ? _a : area.left);
+      const Rmax2 = Math.max(root.right, (_b = this.ribbonEdge("right")) != null ? _b : area.right);
+      const sl = this.sizeOf("left");
+      const sr = this.sizeOf("right");
+      if (sl) this.rememberWidth("left", sl);
+      if (sr) this.rememberWidth("right", sr);
+      const wl2 = sl != null ? sl : fallback(o.width.left);
+      const wr2 = sr != null ? sr : fallback(o.width.right);
+      return {
+        rootL: root.left,
+        rootR: root.right,
+        Lmin: Lmin2,
+        Rmax: Rmax2,
+        Lopen: Lmin2 + wl2,
+        Ropen: Rmax2 - wr2,
+        // The flag flips the moment a toggle starts, so the target is fixed
+        // for the whole animation instead of jumping halfway through.
+        leftFreed: ws.leftSplit.collapsed,
+        rightFreed: ws.rightSplit.collapsed
+      };
+    }
+    const Lmin = Math.min(root.left, area.left);
+    const Rmax = Math.max(root.right, area.right);
+    const leftUsed = root.left - Lmin;
+    const rightUsed = Rmax - root.right;
+    if (leftUsed >= 150) this.rememberWidth("left", leftUsed);
+    if (rightUsed >= 150) this.rememberWidth("right", rightUsed);
+    const wl = leftUsed > 80 ? leftUsed : (_c = this.sizeOf("left")) != null ? _c : fallback(o.width.left);
+    const wr = rightUsed > 80 ? rightUsed : (_d = this.sizeOf("right")) != null ? _d : fallback(o.width.right);
+    return {
+      rootL: root.left,
+      rootR: root.right,
+      Lmin,
+      Rmax,
+      Lopen: Lmin + wl,
+      Ropen: Rmax - wr,
+      leftFreed: leftUsed <= 80,
+      rightFreed: rightUsed <= 80
+    };
+  }
+  *targets() {
+    const ws = this.app.workspace;
+    for (const leaf of ws.getLeavesOfType("markdown")) {
+      if (leaf.getRoot() !== ws.rootSplit) continue;
+      const el = leaf.view.containerEl;
+      if (el.ownerDocument !== document) continue;
+      const src = el.querySelector(".markdown-source-view.mod-cm6");
+      const srcScroller = src == null ? void 0 : src.querySelector(":scope > .cm-editor > .cm-scroller");
+      const srcSizer = srcScroller == null ? void 0 : srcScroller.querySelector(":scope > .cm-sizer");
+      if (src && srcScroller && srcSizer) yield { host: src, scroller: srcScroller, sizer: srcSizer };
+      const pre = el.querySelector(".markdown-reading-view > .markdown-preview-view");
+      const preSizer = pre == null ? void 0 : pre.querySelector(":scope > .markdown-preview-sizer");
+      if (pre && preSizer) yield { host: pre, scroller: pre, sizer: preSizer };
+    }
+  }
+  /** The theme's readable line width in px (it may be set in rem, ch, etc.). */
+  lineWidth() {
+    if (!this.probe) {
+      this.probe = document.body.createDiv();
+      this.probe.setAttr("aria-hidden", "true");
+      this.probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;height:0;width:var(--file-line-width, 700px)";
+    }
+    return this.probe.getBoundingClientRect().width || 700;
+  }
+};
+
 // src/main.ts
 var DEFAULTS = {
   enableLeft: true,
@@ -291,6 +573,11 @@ var DEFAULTS = {
   peekPercent: 45,
   dwellMs: 450,
   secondSmackMs: 900,
+  lineSmooth: true,
+  lineSmoothMs: 250,
+  lineFlow: true,
+  lineFlowModeDesktop: "opposite",
+  lineFlowModeMobile: "freed",
   edgePx: 0,
   debug: false,
   width: { left: 526, right: 448 }
@@ -299,7 +586,7 @@ var REARM_PX = 30;
 var PEEK_SLACK_PX = 24;
 var NO_PEEK_HOLD_MS = 1500;
 var SIDES = ["left", "right"];
-var SidebarSmackPlugin = class extends import_obsidian.Plugin {
+var SidebarSmackPlugin = class extends import_obsidian2.Plugin {
   constructor() {
     super(...arguments);
     this.calibration = null;
@@ -320,6 +607,7 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
     this.lastX = -1;
     this.enabled = true;
     this.saveTimer = null;
+    this.lineFlow = null;
     this.tick = () => {
       this.loop = 0;
       const now = performance.now();
@@ -353,7 +641,9 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
     };
   }
   async onload() {
+    var _a, _b;
     await this.loadSettings();
+    console.log(`[Sidebar Smack] v${(_b = (_a = this.manifest) == null ? void 0 : _a.version) != null ? _b : "?"} loaded`);
     this.addSettingTab(new SmackSettingTab(this.app, this));
     this.registerDomEvent(window, "pointermove", (e) => this.onMove(e), { capture: true, passive: true });
     this.registerDomEvent(document, "pointerout", (e) => this.onOut(e), { capture: true, passive: true });
@@ -367,20 +657,25 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
       callback: () => {
         this.enabled = !this.enabled;
         if (!this.enabled) this.cancelAll();
-        new import_obsidian.Notice(`Sidebar Smack ${this.enabled ? "on" : "off"}`);
+        new import_obsidian2.Notice(`Sidebar Smack ${this.enabled ? "on" : "off"}`);
       }
     });
-    this.app.workspace.onLayoutReady(() => void this.syncHelper());
+    this.app.workspace.onLayoutReady(() => {
+      void this.syncHelper();
+      this.syncLineFlow();
+    });
   }
   onunload() {
-    var _a;
+    var _a, _b;
+    (_a = this.lineFlow) == null ? void 0 : _a.stop();
     this.cancelAll();
-    (_a = this.raw) == null ? void 0 : _a.stop();
+    (_b = this.raw) == null ? void 0 : _b.stop();
     if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
   }
   async loadSettings() {
     var _a, _b;
     const data = (_a = await this.loadData()) != null ? _a : {};
+    delete data.lineFlowMode;
     this.settings = { ...DEFAULTS, ...data, width: { ...DEFAULTS.width, ...(_b = data.width) != null ? _b : {} } };
   }
   async saveSettings() {
@@ -388,7 +683,7 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
   }
   // ── Which hardness model is live ────────────────────────────────────
   get pushSupported() {
-    return import_obsidian.Platform.isDesktopApp && import_obsidian.Platform.isWin;
+    return import_obsidian2.Platform.isDesktopApp && import_obsidian2.Platform.isWin;
   }
   get pushLive() {
     return this.pushStatus === "on" && this.settings.hardness === "push";
@@ -410,7 +705,7 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
     raw.onDead = (why) => {
       this.pushStatus = "failed";
       this.raw = null;
-      new import_obsidian.Notice(`Sidebar Smack: push detection stopped (${why}). Using smack speed instead.`);
+      new import_obsidian2.Notice(`Sidebar Smack: push detection stopped (${why}). Using smack speed instead.`);
     };
     const ok = await raw.start();
     if (ok && this.settings.hardness === "push") {
@@ -419,12 +714,47 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
     } else {
       raw.stop();
       this.pushStatus = ok ? "off" : "failed";
-      if (!ok) new import_obsidian.Notice("Sidebar Smack: couldn't start push detection. Using smack speed instead.");
+      if (!ok) new import_obsidian2.Notice("Sidebar Smack: couldn't start push detection. Using smack speed instead.");
     }
+  }
+  /** Start, stop or refresh the line-width controller to match the settings. */
+  syncLineFlow() {
+    var _a;
+    const s = this.settings;
+    const want = s.lineSmooth || s.lineFlow;
+    if (!want) {
+      (_a = this.lineFlow) == null ? void 0 : _a.stop();
+      this.lineFlow = null;
+      return;
+    }
+    if (!this.lineFlow) {
+      this.lineFlow = new LineFlow(
+        this.app,
+        () => ({
+          smooth: this.settings.lineSmooth,
+          durationMs: this.settings.lineSmoothMs,
+          flow: this.settings.lineFlow,
+          mode: import_obsidian2.Platform.isMobile ? this.settings.lineFlowModeMobile : this.settings.lineFlowModeDesktop,
+          width: this.settings.width
+        }),
+        (side, w) => this.noteWidth(side, w)
+      );
+      this.lineFlow.start();
+    } else this.lineFlow.refresh();
+  }
+  noteWidth(side, width) {
+    width = Math.round(width);
+    if (Math.abs(width - this.settings.width[side]) <= 2) return;
+    this.settings.width[side] = width;
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void this.saveSettings();
+    }, 2e3);
   }
   active() {
     if (!this.enabled) return false;
-    return import_obsidian.Platform.isMobile ? this.settings.enableMobile : this.settings.enableDesktop;
+    return import_obsidian2.Platform.isMobile ? this.settings.enableMobile : this.settings.enableDesktop;
   }
   sideEnabled(side) {
     return side === "left" ? this.settings.enableLeft : this.settings.enableRight;
@@ -670,7 +1000,7 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
   }
   // ── Shared helpers ──────────────────────────────────────────────────
   debugNotice(r) {
-    new import_obsidian.Notice(`${r.side}: ${Math.round(r.value)} ${r.unit} \u2192 ${r.strength}`, 1500);
+    new import_obsidian2.Notice(`${r.side}: ${Math.round(r.value)} ${r.unit} \u2192 ${r.strength}`, 1500);
   }
   split(side) {
     return side === "left" ? this.app.workspace.leftSplit : this.app.workspace.rightSplit;
@@ -683,25 +1013,20 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
     );
   }
   fullWidth(side) {
-    return Math.min(this.settings.width[side], window.innerWidth * 0.85);
+    const size = this.split(side).size;
+    const w = typeof size === "number" && size > 50 ? size : this.settings.width[side] >= 150 ? this.settings.width[side] : 300;
+    return Math.min(w, window.innerWidth * 0.85);
   }
   rememberWidths() {
     var _a, _b;
-    let changed = false;
     for (const side of SIDES) {
-      if (this.split(side).collapsed) continue;
-      const width = Math.round((_b = (_a = this.splitEl(side)) == null ? void 0 : _a.getBoundingClientRect().width) != null ? _b : 0);
-      if (width > 80 && Math.abs(width - this.settings.width[side]) > 2) {
-        this.settings.width[side] = width;
-        changed = true;
+      const split = this.split(side);
+      const size = split.size;
+      if (typeof size === "number" && size > 50) this.noteWidth(side, size);
+      else if (!split.collapsed && import_obsidian2.Platform.isMobile) {
+        const width = (_b = (_a = this.splitEl(side)) == null ? void 0 : _a.getBoundingClientRect().width) != null ? _b : 0;
+        if (width >= 150) this.noteWidth(side, width);
       }
-    }
-    if (changed) {
-      if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
-      this.saveTimer = window.setTimeout(() => {
-        this.saveTimer = null;
-        void this.saveSettings();
-      }, 2e3);
     }
   }
   anchor(side) {
@@ -727,12 +1052,13 @@ var SidebarSmackPlugin = class extends import_obsidian.Plugin {
     return clip;
   }
 };
-var SmackSettingTab = class extends import_obsidian.PluginSettingTab {
+var SmackSettingTab = class extends import_obsidian2.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
   display() {
+    var _a, _b;
     const { containerEl } = this;
     const p = this.plugin;
     const s = p.settings;
@@ -756,23 +1082,23 @@ var SmackSettingTab = class extends import_obsidian.PluginSettingTab {
       list.empty();
       readings.forEach((t, i) => list.createEl("li", { text: t, cls: i === 0 ? "is-latest" : "" }));
     };
-    new import_obsidian.Setting(containerEl).setName("Where").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Left edge").addToggle(
+    new import_obsidian2.Setting(containerEl).setName("Where").setHeading();
+    new import_obsidian2.Setting(containerEl).setName("Left edge").addToggle(
       (t) => t.setValue(s.enableLeft).onChange((v) => (s.enableLeft = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Right edge").addToggle(
+    new import_obsidian2.Setting(containerEl).setName("Right edge").addToggle(
       (t) => t.setValue(s.enableRight).onChange((v) => (s.enableRight = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("On desktop").addToggle(
+    new import_obsidian2.Setting(containerEl).setName("On desktop").addToggle(
       (t) => t.setValue(s.enableDesktop).onChange(async (v) => {
         s.enableDesktop = v;
         await p.saveSettings();
         await p.syncHelper();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("On iPad / mobile").setDesc("Uses the trackpad or mouse pointer. Finger swipes are left to Obsidian.").addToggle((t) => t.setValue(s.enableMobile).onChange((v) => (s.enableMobile = v, save())));
+    new import_obsidian2.Setting(containerEl).setName("On iPad / mobile").setDesc("Uses the trackpad or mouse pointer. Finger swipes are left to Obsidian.").addToggle((t) => t.setValue(s.enableMobile).onChange((v) => (s.enableMobile = v, save())));
     if (p.pushSupported) {
-      new import_obsidian.Setting(containerEl).setName("Hardness").setDesc("Push: how hard you keep pushing once the cursor is against the edge (Windows only; runs a tiny hidden helper). Speed: how fast the cursor hits the edge.").addDropdown(
+      new import_obsidian2.Setting(containerEl).setName("Hardness").setDesc("Push: how hard you keep pushing once the cursor is against the edge (Windows only; runs a tiny hidden helper). Speed: how fast the cursor hits the edge.").addDropdown(
         (d) => d.addOption("push", "How hard I keep pushing").addOption("speed", "How fast I hit the edge").setValue(s.hardness).onChange(async (v) => {
           s.hardness = v;
           await p.saveSettings();
@@ -782,49 +1108,66 @@ var SmackSettingTab = class extends import_obsidian.PluginSettingTab {
       );
     }
     if (usingPush) {
-      new import_obsidian.Setting(containerEl).setName("Push").setHeading();
-      new import_obsidian.Setting(containerEl).setName("Light limit").setDesc("Push pressure at or below this does nothing.").addSlider(
+      new import_obsidian2.Setting(containerEl).setName("Push").setHeading();
+      new import_obsidian2.Setting(containerEl).setName("Light limit").setDesc("Push pressure at or below this does nothing.").addSlider(
         (sl) => sl.setLimits(0, 1e3, 10).setValue(s.pushLight).setDynamicTooltip().onChange((v) => (s.pushLight = v, save()))
       );
-      new import_obsidian.Setting(containerEl).setName("Open / close at").setDesc("Push pressure that opens a closed sidebar or closes an open one. In between, the sidebar follows your push.").addSlider(
+      new import_obsidian2.Setting(containerEl).setName("Open / close at").setDesc("Push pressure that opens a closed sidebar or closes an open one. In between, the sidebar follows your push.").addSlider(
         (sl) => sl.setLimits(50, 3e3, 25).setValue(s.pushOpen).setDynamicTooltip().onChange((v) => (s.pushOpen = v, save()))
       );
-      new import_obsidian.Setting(containerEl).setName("Spring back (ms)").setDesc("How quickly pressure drains when you ease off. Lower = snappier slide back, but harder to build up.").addSlider(
+      new import_obsidian2.Setting(containerEl).setName("Spring back (ms)").setDesc("How quickly pressure drains when you ease off. Lower = snappier slide back, but harder to build up.").addSlider(
         (sl) => sl.setLimits(40, 400, 10).setValue(s.springMs).setDynamicTooltip().onChange((v) => (s.springMs = v, save()))
       );
-      new import_obsidian.Setting(containerEl).setName("Furthest peek (%)").setDesc("How far the sidebar slides out just before it snaps open.").addSlider(
+      new import_obsidian2.Setting(containerEl).setName("Furthest peek (%)").setDesc("How far the sidebar slides out just before it snaps open.").addSlider(
         (sl) => sl.setLimits(20, 90, 5).setValue(s.pushReveal).setDynamicTooltip().onChange((v) => (s.pushReveal = v, save()))
       );
     }
-    new import_obsidian.Setting(containerEl).setName(usingPush ? "Smack speed (iPad and fallback)" : "Smack speed").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Light limit (px/s)").setDesc("Smacks at or below this speed do nothing.").addSlider(
+    new import_obsidian2.Setting(containerEl).setName(usingPush ? "Smack speed (iPad and fallback)" : "Smack speed").setHeading();
+    new import_obsidian2.Setting(containerEl).setName("Light limit (px/s)").setDesc("Smacks at or below this speed do nothing.").addSlider(
       (sl) => sl.setLimits(200, 6e3, 100).setValue(s.lightMax).setDynamicTooltip().onChange((v) => (s.lightMax = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Hard threshold (px/s)").setDesc("At or above this, the sidebar opens or closes straight away. Anything between the two peeks.").addSlider(
+    new import_obsidian2.Setting(containerEl).setName("Hard threshold (px/s)").setDesc("At or above this, the sidebar opens or closes straight away. Anything between the two peeks.").addSlider(
       (sl) => sl.setLimits(1e3, 15e3, 250).setValue(s.hardMin).setDynamicTooltip().onChange((v) => (s.hardMin = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Peek size (%)").addSlider(
+    new import_obsidian2.Setting(containerEl).setName("Peek size (%)").addSlider(
       (sl) => sl.setLimits(15, 80, 5).setValue(s.peekPercent).setDynamicTooltip().onChange((v) => (s.peekPercent = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Hold to open (ms)").setDesc("Leave the pointer on a peek this long and it opens. 0 = never.").addSlider(
+    new import_obsidian2.Setting(containerEl).setName("Hold to open (ms)").setDesc("Leave the pointer on a peek this long and it opens. 0 = never.").addSlider(
       (sl) => sl.setLimits(0, 1500, 50).setValue(s.dwellMs).setDynamicTooltip().onChange((v) => (s.dwellMs = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Follow-up window (ms)").setDesc("After a medium smack on an open sidebar, a second smack within this time closes it.").addSlider(
+    new import_obsidian2.Setting(containerEl).setName("Follow-up window (ms)").setDesc("After a medium smack on an open sidebar, a second smack within this time closes it.").addSlider(
       (sl) => sl.setLimits(300, 2e3, 50).setValue(s.secondSmackMs).setDynamicTooltip().onChange((v) => (s.secondSmackMs = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Other").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Edge tolerance (px)").setDesc("How close to the edge counts as touching it.").addSlider(
+    new import_obsidian2.Setting(containerEl).setName("Readable line length").setHeading();
+    const lineSave = async () => {
+      await p.saveSettings();
+      p.syncLineFlow();
+    };
+    new import_obsidian2.Setting(containerEl).setName("Animate line length").setDesc("Glide instead of snapping when readable line length is toggled or a sidebar opens or closes.").addToggle((t) => t.setValue(s.lineSmooth).onChange(async (v) => (s.lineSmooth = v, await lineSave())));
+    new import_obsidian2.Setting(containerEl).setName("Animation length (ms)").addSlider(
+      (sl) => sl.setLimits(80, 600, 10).setValue(s.lineSmoothMs).setDynamicTooltip().onChange(async (v) => (s.lineSmoothMs = v, await lineSave()))
+    );
+    new import_obsidian2.Setting(containerEl).setName("Grow into closed sidebars").setDesc("With readable line length on, the text column normally sits where it is with both sidebars open. Close a sidebar and the text widens into the space it frees, keeping the other edge still. Only for a note that fills the main area.").addToggle((t) => t.setValue(s.lineFlow).onChange(async (v) => (s.lineFlow = v, await lineSave())));
+    const edgeSetting = (name, key) => new import_obsidian2.Setting(containerEl).setName(name).setDesc("Closed side: closing the left sidebar moves the left edge out. Opposite side: closing the left sidebar moves the right edge out.").addDropdown(
+      (d) => d.addOption("freed", "Closed side").addOption("opposite", "Opposite side").setValue(s[key]).onChange(async (v) => (s[key] = v, await lineSave()))
+    );
+    edgeSetting("Which edge moves \u2014 PC", "lineFlowModeDesktop");
+    edgeSetting("Which edge moves \u2014 iPad", "lineFlowModeMobile");
+    new import_obsidian2.Setting(containerEl).setName("Other").setHeading();
+    new import_obsidian2.Setting(containerEl).setName("Edge tolerance (px)").setDesc("How close to the edge counts as touching it.").addSlider(
       (sl) => sl.setLimits(0, 12, 1).setValue(s.edgePx).setDynamicTooltip().onChange((v) => (s.edgePx = v, save()))
     );
-    new import_obsidian.Setting(containerEl).setName("Show readings").setDesc("Pop up a notice with the reading every time you push or smack an edge.").addToggle((t) => t.setValue(s.debug).onChange((v) => (s.debug = v, save())));
-    new import_obsidian.Setting(containerEl).setName("Reset to defaults").addButton(
+    new import_obsidian2.Setting(containerEl).setName("Show readings").setDesc("Pop up a notice with the reading every time you push or smack an edge.").addToggle((t) => t.setValue(s.debug).onChange((v) => (s.debug = v, save())));
+    new import_obsidian2.Setting(containerEl).setName("Reset to defaults").addButton(
       (b) => b.setButtonText("Reset").onClick(async () => {
         p.settings = { ...DEFAULTS, width: s.width };
         await p.saveSettings();
         await p.syncHelper();
+        p.syncLineFlow();
         this.display();
       })
     );
+    containerEl.createDiv({ cls: "sidebar-smack-version", text: `Sidebar Smack v${(_b = (_a = p.manifest) == null ? void 0 : _a.version) != null ? _b : "?"}` });
   }
   hide() {
     this.plugin.calibration = null;
